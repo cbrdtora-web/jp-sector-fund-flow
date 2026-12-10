@@ -11,6 +11,7 @@ root/17業種/33業種/テーマ/サブテーマの集計データのみを含�
   artifact/data/tree.json   階層構造(集計ノードのみ)
   artifact/data/meta.json   最終更新日時など(docs/data/meta.jsonをそのままコピー)
   artifact/data/series/*.json  各集計ノードの時系列データ
+  artifact/data/investor_flows.json  投資部門別売買状況(JPX実データ、週次・市場全体)
 
 このスクリプトは docs/ のデータが最新であることを前提とする
 (GitHub Actionsの daily-update.yml 実行後に呼び出すことを想定)。
@@ -71,6 +72,9 @@ def build_data() -> None:
         json.dump({"root": tree["root"], "nodes": new_nodes}, f, ensure_ascii=False, separators=(",", ":"))
 
     shutil.copy(os.path.join(DOCS_DATA, "meta.json"), os.path.join(OUT_DATA, "meta.json"))
+    inv = os.path.join(DOCS_DATA, "investor_flows.json")
+    if os.path.exists(inv):
+        shutil.copy(inv, os.path.join(OUT_DATA, "investor_flows.json"))
 
     print(f"artifact snapshot: nodes={len(new_nodes)} series_copied={copied} missing={missing}")
 

@@ -210,3 +210,5 @@ body {
 @media (max-width: 480px) {
   body { padding: 12px; }
 }
+
+.chart-note { font-size: 11px; line-height: 1.6; color: var(--text-secondary, #888); margin: 8px 0 0; }

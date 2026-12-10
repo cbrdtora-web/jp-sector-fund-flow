@@ -40,11 +40,16 @@ jobs:
       - name: サイト用データを生成
         run: python scripts/build_site_data.py
 
+      - name: 投資部門別売買状況(JPX)を取得
+        # JPX側の不調で日次更新全体が止まらないよう、失敗しても続行する
+        continue-on-error: true
+        run: python scripts/fetch_investor_flows.py
+
       - name: 変更をコミット
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/universe.csv data/prices docs
+          git add data/universe.csv data/prices data/investor_flows.csv docs
           if git diff --cached --quiet; then
             echo "変更なし"
           else

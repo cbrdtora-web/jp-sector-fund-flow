@@ -543,6 +543,30 @@
     return { themeChildren, directStocks, subthemeNodes };
   }
 
+
+  // 投資部門別売買状況(JPX公表の実データ・週次・市場全体)。推定値ではない。
+  let investorData = null;
+  async function renderInvestorChart(container, rebase) {
+    try {
+      if (!investorData) investorData = await fetchJson("data/investor_flows.json");
+    } catch (e) {
+      return; // データが無い場合は表示しない
+    }
+    const entries = investorData.investors.map((inv) => ({ id: inv.id, name: inv.name, records: inv.records }));
+    renderMultiLineChart(
+      container,
+      `実際の資金の動き: 投資部門別 累積買越額(JPX公表・週次・市場全体、〜${investorData.last_week_end})`,
+      entries, "flow", rebase, null
+    );
+    const note = document.createElement("p");
+    note.className = "chart-note";
+    note.textContent =
+      "日本取引所グループ(JPX)の「投資部門別売買状況」(東証・名証の二市場、資本金30億円以上の取引参加者)の" +
+      "買い−売りを週ごとに積み上げた実データです。上の業種別の指数(値動きと売買代金からの推定)とは違い、" +
+      "誰が実際に買い越し/売り越したかを表しますが、業種別・銘柄別の内訳はありません。凡例をクリックで表示切替。";
+    container.lastElementChild.appendChild(note);
+  }
+
   async function renderTop() {
     const chartArea = document.getElementById("chart-area");
     chartArea.innerHTML = '<p class="loading">読み込み中…</p>';
@@ -563,6 +587,7 @@
       path = [path[0], { id: nodeId, name: node.name }];
       render();
     });
+    await renderInvestorChart(chartArea, "diff");
   }
 
   async function renderSector(sectorId) {
