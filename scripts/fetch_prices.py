@@ -13,6 +13,8 @@ Yahoo!ファイナンスのチャートAPIに切り替えた。)
 当日分は日本時間 SETTLED_HOUR 時を過ぎるまで保存しない(GitHub の予約が遅れて取引時間中に
 動くと、途中の値が確定値として残ってしまうため)。
 初回実行でファイルが無い銘柄は過去 BACKFILL_YEARS 年分をまとめて取得する。
+保存済みが YOUNG_ROWS 日未満の銘柄も同じ期間を取り、抜けている日を足す(上場直後は初回の取得で
+最新の日しか返らないことがあり、そのままだと前の日が抜けたままになるため。要求の回数は変わらない)。
 --mode は完了時のログ表示のためだけの区別で、取得ロジック自体は同じ。
 
 GIT_CHECKPOINT_COMMIT=1 が設定されている場合(GitHub Actions上でのみ想定)、
@@ -41,6 +43,7 @@ CHECKPOINT_INTERVAL = 100
 JST = dt.timezone(dt.timedelta(hours=9))
 SETTLED_HOUR = 17  # 当日の値が固まったとみなす時刻(日本時間。取引終了は15:30、配信は約20分遅れ)
 REFETCH_DAYS = 30  # 保存済みの最終日から何日さかのぼって取り直すか
+YOUNG_ROWS = 60  # 保存済みがこの日数より少ない銘柄は、前の日や途中の日の抜けも埋める
 SPLIT_MARGIN_DAYS = 3  # 分割の記録日は前後にずれることがあるので、この日数だけ余分に空けてから直す
 SAME_CLOSE = 0.003     # 終値が「合っている」とみなす差
 BIG_CLOSE = 0.03       # これより大きい終値の差は、分割調整の違いの疑いも調べる
@@ -144,6 +147,34 @@ def merge(old: pd.DataFrame, new: pd.DataFrame,
     return result.reset_index(), len(fix)
 
 
+def fill_gaps(kept: pd.DataFrame, new: pd.DataFrame, old_dates: list[str],
+              splits: list[tuple[str, float]] | None) -> tuple[pd.DataFrame, int]:
+    """保存済みの最終日より前で抜けている日を new から足す。-> (結果, 足した日数)。すでにある日は変えない。
+    分割があるか不明のとき、保存済みの日と値が合わないときは、調整の違いが混ざるので足さない。"""
+    if splits is None or splits or not old_dates:
+        return kept, 0
+    cols = PRICE_COLS + ["Volume"]
+    a = kept.set_index("Date")
+    b = new.drop_duplicates(subset="Date").set_index("Date")[cols].astype(float)
+    both = b.index.intersection(old_dates)
+    if len(both) == 0:
+        return kept, 0
+    off = (b.loc[both, "Close"] / a.loc[both, "Close"] - 1).abs()
+    if not (off <= BIG_CLOSE).all() or (off > SAME_CLOSE).sum() * 2 > len(both):
+        return kept, 0
+    add = b[(b.index < max(old_dates)) & ~b.index.isin(a.index)]
+    good = (np.isfinite(add).all(axis=1) & (add[PRICE_COLS] > 0).all(axis=1) & (add["Volume"] >= 0)
+            & (add["Low"] <= add[["Open", "Close"]].min(axis=1)) & (add["High"] >= add[["Open", "Close"]].max(axis=1)))
+    add = add[good]
+    if add.empty:
+        return kept, 0
+    if pd.api.types.is_integer_dtype(a["Volume"]):
+        add = add.assign(Volume=add["Volume"].round().astype("int64"))
+    result = pd.concat([a, add]).sort_index()
+    result.index.name = "Date"
+    return result.reset_index(), len(add)
+
+
 def fetch_yahoo(code: str, period1: int, period2: int) -> pd.DataFrame | None:
     params = {"period1": period1, "period2": period2, "interval": "1d", "events": "split"}
     for attempt in range(1, MAX_RETRIES + 1):
@@ -182,29 +213,37 @@ def fetch_yahoo(code: str, period1: int, period2: int) -> pd.DataFrame | None:
     return None
 
 
-def existing_last_date(code: str) -> str | None:
+def existing_last_date(code: str) -> tuple[str | None, int]:
+    """-> (保存済みの最終日, 保存済みの日数)"""
     path = os.path.join(PRICES_DIR, f"{code}.csv")
     if not os.path.exists(path):
-        return None
+        return None, 0
     df = pd.read_csv(path)
     if df.empty:
-        return None
-    return str(df["Date"].max())
+        return None, 0
+    return str(df["Date"].max()), df["Date"].nunique()
 
 
-def save(code: str, new_df: pd.DataFrame, splits: list[tuple[str, float]] | None) -> int:
-    """-> 値を直した日数"""
+def save(code: str, new_df: pd.DataFrame, splits: list[tuple[str, float]] | None) -> tuple[int, int]:
+    """-> (値を直した日数, 抜けを埋めた日数)"""
     path = os.path.join(PRICES_DIR, f"{code}.csv")
-    fixed = 0
+    fixed = filled = 0
     if os.path.exists(path):
         old_df = pd.read_csv(path, float_precision="round_trip")
-        combined, fixed = merge(old_df, new_df, splits)
-        if fixed == 0 and len(combined) == old_df["Date"].nunique():
-            return 0
+        rows = old_df["Date"].nunique()
+        recent = new_df
+        if 0 < rows < YOUNG_ROWS:  # 値の直しは、ほかの銘柄と同じく直近の日だけを対象にする
+            since = dt.date.fromisoformat(str(old_df["Date"].max())) - dt.timedelta(days=REFETCH_DAYS)
+            recent = new_df[new_df["Date"] >= since.isoformat()]
+        combined, fixed = merge(old_df, recent, splits)
+        if 0 < rows < YOUNG_ROWS:
+            combined, filled = fill_gaps(combined, new_df, list(old_df["Date"].dropna().unique()), splits)
+        if fixed == 0 and len(combined) == rows:
+            return 0, 0
     else:
         combined = new_df.sort_values("Date")
     combined.to_csv(path, index=False, encoding="utf-8")
-    return fixed
+    return fixed, filled
 
 
 def checkpoint_commit(progress_note: str) -> None:
@@ -232,10 +271,11 @@ def run(mode: str, limit: int | None = None) -> None:
     settled = settled_date()  # 途中で17時をまたいでも銘柄ごとに最終日が変わらないよう、最初に1回だけ決める
     ok, up_to_date, empty = 0, 0, 0
     fixed_stocks, fixed_days = 0, 0
+    filled_stocks, filled_days = 0, 0
     start_time = time.monotonic()
 
     for i, code in enumerate(codes, start=1):
-        last = existing_last_date(code)
+        last, rows = existing_last_date(code)
         if last is None:
             start_date = settled - dt.timedelta(days=365 * BACKFILL_YEARS)
         else:
@@ -244,6 +284,8 @@ def run(mode: str, limit: int | None = None) -> None:
                 up_to_date += 1
                 continue
             start_date = last_date - dt.timedelta(days=REFETCH_DAYS)
+            if rows < YOUNG_ROWS:
+                start_date = settled - dt.timedelta(days=365 * BACKFILL_YEARS)
 
         df = fetch_yahoo(code, to_unix(start_date), to_unix(settled + dt.timedelta(days=1)))
         splits = []
@@ -253,9 +295,11 @@ def run(mode: str, limit: int | None = None) -> None:
         if df is None or df.empty:
             empty += 1
         else:
-            n = save(code, df, splits)
+            n, filled = save(code, df, splits)
             fixed_stocks += n > 0
             fixed_days += n
+            filled_stocks += filled > 0
+            filled_days += filled
             ok += 1
 
         if i % 50 == 0:
@@ -273,6 +317,7 @@ def run(mode: str, limit: int | None = None) -> None:
 
     checkpoint_commit(f"{len(codes)}/{len(codes)} 銘柄処理済み(完了)")
     print(f"直近{REFETCH_DAYS}日の取り直しで値を直した: {fixed_stocks} 銘柄・のべ {fixed_days} 日")
+    print(f"保存済みが少ない銘柄の抜けを埋めた: {filled_stocks} 銘柄・のべ {filled_days} 日")
     print(f"完了({mode}): 取得 {ok} / 更新済み {up_to_date} / データなし {empty} (全 {len(codes)} 銘柄)")
 
 
